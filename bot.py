@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-SyntheticPulse — Step Index 300 Tick Scalper — CLOUD PAPER TRADER (v1.2)
+SyntheticPulse — Step Index 300 Tick Scalper — CLOUD PAPER TRADER (v2.0)
 ========================================================================
-v1.2 connection hardening:
-  - websockets lib primary (same client as vbot), aiohttp fallback
-  - browser-like User-Agent + Origin header on handshake
-  - endpoint fallback: derivws -> binaryws -> frontend.binaryws
-  - Retry-After-aware backoff (60s on 520/403/429, no hammering)
-  - 30s app-level ping per Deriv keep-alive docs
-Everything else identical to v1.1 (paper Mode A vs Mode B, Supabase, TG).
-NO REAL MONEY.
+Migrated to Deriv's NEW public Options WebSocket (legacy v3 API retired):
+  wss://api.derivws.com/trading/v1/options/ws/public   (no app_id, no auth)
+  Step Index 300 symbol = stpRNG3
+  active_symbols fields = underlying_symbol / underlying_symbol_name
+Public feed quotes the index (bid==ask==quote). Mode A settles on that
+quote (payout margin only). Mode B models the MT5 execution spread of
+0.3 (verified on MT5 mobile, 14 Dec 2026) via MT5_SPREAD env.
+NO REAL MONEY. Paper evidence gathering only.
 """
 
 import asyncio
@@ -49,19 +49,17 @@ def _envb(name, default="0"):
 
 
 class Config:
-    APP_ID      = _env("DERIV_APP_ID", "1089")
-    DERIV_TOKEN = _env("DERIV_API_TOKEN", "")
-    WS_HOSTS    = [
-        "wss://ws.derivws.com/websockets/v3",
-        "wss://ws.binaryws.com/websockets/v3",
-        "wss://frontend.binaryws.com/websockets/v3",
-    ]
-    BROWSER_UA  = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                   "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-    ORIGIN      = "https://app.deriv.com"
+    # New public market-data endpoint (no auth / no app_id needed)
+    WS_URL = _env("DERIV_WS_URL",
+                  "wss://api.derivws.com/trading/v1/options/ws/public")
+    APP_ID = _env("DERIV_APP_ID", "")   # kept for Phase-2 authenticated trading
+    BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+    ORIGIN = "https://app.deriv.com"
 
     SYMBOL_HINT     = _env("SYMBOL_HINT", "step index 300")
-    FALLBACK_SYMBOL = "stpRNG300"
+    FALLBACK_SYMBOL = "stpRNG3"          # NEW code for Step Index 300
+    MT5_SPREAD      = _envf("MT5_SPREAD", 0.3)   # measured on MT5 mobile
 
     STREAK_THRESHOLD      = _envi("STREAK_THRESHOLD", 4)
     MIN_SPREAD_RATIO      = _envf("MIN_SPREAD_RATIO", 1.0)
@@ -104,7 +102,7 @@ def dir_str(d: int) -> str:
 
 
 # ============================================================
-# MODELS (unchanged from v1.1)
+# MODELS
 # ============================================================
 @dataclass
 class Tick:
@@ -199,7 +197,7 @@ class TradeB:
 
 
 # ============================================================
-# STATS (unchanged)
+# STATS
 # ============================================================
 class StatsTracker:
     def __init__(self, name: str):
@@ -237,7 +235,7 @@ class StatsTracker:
 
 
 # ============================================================
-# ENGINE (unchanged)
+# ENGINE
 # ============================================================
 class ScalperEngine:
     def __init__(self, queue: asyncio.Queue):
@@ -256,6 +254,7 @@ class ScalperEngine:
         self.statsB = StatsTracker("B")
         self.tick_count = 0
         self.last_spread_ratio = None
+        self.spread_source = None
 
     def _measure_step(self):
         if self.step is None and len(self.diffs) >= 20:
@@ -326,6 +325,8 @@ class ScalperEngine:
                 "step": self.step,
                 "tick_interval_median_sec": self.tick_interval_median(),
                 "last_spread_ratio": self.last_spread_ratio,
+                "spread_source": self.spread_source,
+                "mt5_spread_model": CFG.MT5_SPREAD,
                 "cost_ticks_per_round_trip": CFG.COST_TICKS_ROUND_TRIP,
                 "modeA": self.statsA.dict(),
                 "modeB": self.statsB.dict(),
@@ -346,7 +347,7 @@ ENGINE: Optional[ScalperEngine] = None
 
 
 # ============================================================
-# OUTBOUND (unchanged)
+# OUTBOUND
 # ============================================================
 async def post_supabase(session, row):
     if not (CFG.SUPABASE_URL and CFG.SUPABASE_KEY):
@@ -402,10 +403,9 @@ async def summarizer_loop(q):
 
 
 # ============================================================
-# CONNECTION LAYER (v1.2 hardened)
+# CONNECTION LAYER (v2.0 — new public Options WS)
 # ============================================================
 class WSConn:
-    """Uniform wrapper over websockets-lib or aiohttp ws client."""
     def __init__(self, raw, kind, session=None):
         self.raw = raw
         self.kind = kind
@@ -431,10 +431,7 @@ class WSConn:
 
     async def close(self):
         try:
-            if self.kind == "ws":
-                await self.raw.close()
-            else:
-                await self.raw.close()
+            await self.raw.close()
         except Exception:
             pass
         if self.session is not None:
@@ -442,42 +439,36 @@ class WSConn:
 
 
 async def open_ws() -> WSConn:
-    last_err = None
-    for host in CFG.WS_HOSTS:
-        url = f"{host}?app_id={CFG.APP_ID}"
-        if websockets is not None:
-            try:
-                raw = await websockets.connect(
-                    url,
-                    origin=CFG.ORIGIN,
-                    user_agent_header=CFG.BROWSER_UA,
-                    open_timeout=20,
-                    ping_interval=20,
-                    ping_timeout=20,
-                    close_timeout=5,
-                    max_size=2 ** 20,
-                    compression=None,
-                )
-                print(f"connected via {host} [websockets lib]", flush=True)
-                return WSConn(raw, "ws")
-            except Exception as e:
-                last_err = e
-                print(f"handshake failed {host} [ws]: {type(e).__name__} {str(e)[:140]}",
-                      flush=True)
-        try:
-            session = aiohttp.ClientSession()
-            raw = await session.ws_connect(
-                url,
-                headers={"Origin": CFG.ORIGIN, "User-Agent": CFG.BROWSER_UA},
-                heartbeat=30,
-            )
-            print(f"connected via {host} [aiohttp]", flush=True)
-            return WSConn(raw, "aiohttp", session)
-        except Exception as e:
-            last_err = e
-            print(f"handshake failed {host} [aiohttp]: {str(e)[:140]}", flush=True)
-            await session.close()
-    raise ConnectionError(f"all endpoints failed: {last_err}")
+    try:
+        if websockets is None:
+            raise RuntimeError("websockets lib missing")
+        raw = await websockets.connect(
+            CFG.WS_URL,
+            origin=CFG.ORIGIN,
+            user_agent_header=CFG.BROWSER_UA,
+            open_timeout=20,
+            ping_interval=20,
+            ping_timeout=20,
+            close_timeout=5,
+            max_size=2 ** 20,
+            compression=None,
+        )
+        print("connected [websockets lib]", flush=True)
+        return WSConn(raw, "ws")
+    except Exception as e:
+        print(f"ws-lib handshake failed: {type(e).__name__} {str(e)[:140]}", flush=True)
+    session = aiohttp.ClientSession()
+    try:
+        raw = await session.ws_connect(
+            CFG.WS_URL,
+            headers={"Origin": CFG.ORIGIN, "User-Agent": CFG.BROWSER_UA},
+            heartbeat=30,
+        )
+        print("connected [aiohttp]", flush=True)
+        return WSConn(raw, "aiohttp", session)
+    except Exception:
+        await session.close()
+        raise
 
 
 async def recv_until(ws: WSConn, types: set, timeout: float = 20):
@@ -497,18 +488,18 @@ async def recv_until(ws: WSConn, types: set, timeout: float = 20):
 
 
 async def discover_symbol(ws: WSConn) -> str:
-    await ws.send({"active_symbols": "brief", "product_type": "basic",
-                   "req_id": next_req_id()})
+    await ws.send({"active_symbols": "brief", "req_id": next_req_id()})
     resp = await recv_until(ws, {"active_symbols", "error"})
     if not resp or "error" in resp:
         print("active_symbols failed -> fallback", CFG.FALLBACK_SYMBOL)
         return CFG.FALLBACK_SYMBOL
     words = CFG.SYMBOL_HINT.lower().split()
     for s in resp.get("active_symbols", []):
-        name = s.get("display_name", "").lower()
-        if all(w in name for w in words):
-            print("symbol:", s.get("display_name"), "->", s.get("symbol"))
-            return s.get("symbol")
+        name = (s.get("underlying_symbol_name") or s.get("display_name") or "").lower()
+        code = s.get("underlying_symbol") or s.get("symbol")
+        if code and all(w in name for w in words):
+            print("symbol:", name, "->", code)
+            return code
     print("no exact match -> fallback", CFG.FALLBACK_SYMBOL)
     return CFG.FALLBACK_SYMBOL
 
@@ -528,7 +519,7 @@ async def fetch_payout(ws: WSConn, symbol: str):
                 return
         except (TypeError, ValueError):
             pass
-    print(f"payout fetch failed -> assumed {CFG.MODE_A_PAYOUT_NET:.4f}")
+    print(f"payout unavailable on public channel -> assumed {CFG.MODE_A_PAYOUT_NET:.4f}")
 
 
 async def pinger(ws: WSConn):
@@ -543,9 +534,6 @@ async def pinger(ws: WSConn):
 
 
 async def stream(ws: WSConn):
-    if CFG.DERIV_TOKEN:
-        await ws.send({"authorize": CFG.DERIV_TOKEN, "req_id": next_req_id()})
-        await recv_until(ws, {"authorize", "error"})
     symbol = await discover_symbol(ws)
     await fetch_payout(ws, symbol)
     await ws.send({"ticks": symbol, "subscribe": 1, "req_id": next_req_id()})
@@ -557,12 +545,17 @@ async def stream(ws: WSConn):
             if data is None or data.get("msg_type") != "tick":
                 continue
             t = data.get("tick", {})
-            ENGINE.on_tick(Tick(
-                quote=float(t.get("quote", 0)),
-                bid=float(t["bid"]) if t.get("bid") is not None else None,
-                ask=float(t["ask"]) if t.get("ask") is not None else None,
-                epoch=int(t.get("epoch", 0)),
-            ))
+            q = float(t.get("quote", 0))
+            bid = float(t["bid"]) if t.get("bid") is not None else q
+            ask = float(t["ask"]) if t.get("ask") is not None else q
+            if abs(ask - bid) < 1e-9:
+                # public feed quotes the index; model MT5 execution spread
+                bid, ask = q, q + CFG.MT5_SPREAD
+                ENGINE.spread_source = f"modeled MT5 spread {CFG.MT5_SPREAD}"
+            else:
+                ENGINE.spread_source = "live feed bid/ask"
+            ENGINE.on_tick(Tick(quote=q, bid=bid, ask=ask,
+                                epoch=int(t.get("epoch", 0))))
     finally:
         ping_task.cancel()
 
@@ -581,7 +574,7 @@ async def bot_loop():
             msg = str(e)
             print("stream error:", type(e).__name__, msg[:200], flush=True)
             if any(code in msg for code in ("520", "403", "429")):
-                delay = max(delay, 60)   # honor Retry-After, stop hammering
+                delay = max(delay, 60)
         finally:
             if ws is not None:
                 await ws.close()
@@ -610,10 +603,9 @@ async def main():
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", CFG.PORT)
     await site.start()
-    print(f"[boot] health on :{CFG.PORT} | hint='{CFG.SYMBOL_HINT}' "
-          f"streak>={CFG.STREAK_THRESHOLD} | ws_lib={'yes' if websockets else 'no'}",
-          flush=True)
-    q.put_nowait(("summary", "SyntheticPulse • Step300 paper bot ONLINE (cloud v1.2)"))
+    print(f"[boot] health on :{CFG.PORT} | ws={CFG.WS_URL} | "
+          f"hint='{CFG.SYMBOL_HINT}' streak>={CFG.STREAK_THRESHOLD}", flush=True)
+    q.put_nowait(("summary", "SyntheticPulse • Step300 paper bot ONLINE (cloud v2.0, new API)"))
     await asyncio.gather(bot_loop(), reporter_loop(q), summarizer_loop(q))
 
 
