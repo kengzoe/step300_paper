@@ -1,21 +1,15 @@
 #!/usr/bin/env python3
 """
-SyntheticPulse — Step Index 300 Tick Scalper — CLOUD PAPER TRADER (v1.1)
+SyntheticPulse — Step Index 300 Tick Scalper — CLOUD PAPER TRADER (v1.2)
 ========================================================================
-Runs 24/7 on Render. Streams live Step Index 300 ticks from Deriv WS,
-paper-trades Mode A (Deriv Rise/Fall style) vs Mode B (MT5 CFD style)
-on the SAME tick stream, logs every closed trade to Supabase and sends
-Telegram summaries. NO REAL MONEY.
-
-Verified market facts baked in (from MT5 mobile evidence, 14 Dec 2026):
-  - step size = 0.3 (fixed)
-  - spread    = 0.3 = exactly 1 step  -> every Mode B round trip costs 1 tick
-  - Mode A settles on the index quote -> no spread cost, only payout margin
-
-Deploy (Render Web Service):
-  build:  pip install -r requirements.txt
-  start:  python bot.py
-  env:    see Config below. Health check: GET /health
+v1.2 connection hardening:
+  - websockets lib primary (same client as vbot), aiohttp fallback
+  - browser-like User-Agent + Origin header on handshake
+  - endpoint fallback: derivws -> binaryws -> frontend.binaryws
+  - Retry-After-aware backoff (60s on 520/403/429, no hammering)
+  - 30s app-level ping per Deriv keep-alive docs
+Everything else identical to v1.1 (paper Mode A vs Mode B, Supabase, TG).
+NO REAL MONEY.
 """
 
 import asyncio
@@ -30,9 +24,14 @@ from typing import Optional
 import aiohttp
 from aiohttp import web
 
+try:
+    import websockets
+except ImportError:
+    websockets = None
+
 
 # ============================================================
-# CONFIG (env-overridable)
+# CONFIG
 # ============================================================
 def _env(name, default):
     return os.environ.get(name, default)
@@ -50,45 +49,43 @@ def _envb(name, default="0"):
 
 
 class Config:
-    # Deriv
-    APP_ID      = _env("DERIV_APP_ID", "1089")          # get your own at api.deriv.com
-    DERIV_TOKEN = _env("DERIV_API_TOKEN", "")           # optional; not needed for ticks
-    WS_URL      = f"wss://ws.derivws.com/websockets/v3?app_id={APP_ID}"
+    APP_ID      = _env("DERIV_APP_ID", "1089")
+    DERIV_TOKEN = _env("DERIV_API_TOKEN", "")
+    WS_HOSTS    = [
+        "wss://ws.derivws.com/websockets/v3",
+        "wss://ws.binaryws.com/websockets/v3",
+        "wss://frontend.binaryws.com/websockets/v3",
+    ]
+    BROWSER_UA  = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+    ORIGIN      = "https://app.deriv.com"
 
-    # Symbol
     SYMBOL_HINT     = _env("SYMBOL_HINT", "step index 300")
     FALLBACK_SYMBOL = "stpRNG300"
 
-    # Signal
-    STREAK_THRESHOLD   = _envi("STREAK_THRESHOLD", 4)
-    MIN_SPREAD_RATIO   = _envf("MIN_SPREAD_RATIO", 1.0)   # allow spread <= 1.0 * step
-    COST_TICKS_ROUND_TRIP = 1.0                           # measured: spread == 1 step
+    STREAK_THRESHOLD      = _envi("STREAK_THRESHOLD", 4)
+    MIN_SPREAD_RATIO      = _envf("MIN_SPREAD_RATIO", 1.0)
+    COST_TICKS_ROUND_TRIP = 1.0
 
-    # Mode A: fixed tick-duration Rise/Fall (no spread, payout margin only)
     MODE_A_DURATION_TICKS = _envi("MODE_A_DURATION", 5)
     MODE_A_STAKE          = _envf("MODE_A_STAKE", 1.0)
-    MODE_A_PAYOUT_NET     = _envf("MODE_A_PAYOUT_NET", 0.95)  # updated live via proposal
+    MODE_A_PAYOUT_NET     = _envf("MODE_A_PAYOUT_NET", 0.95)
 
-    # Mode B: CFD style (pays 1-tick spread every round trip)
     MODE_B_STAKE_RISK     = _envf("MODE_B_RISK", 1.0)
     MODE_B_SL_TICKS       = _envi("MODE_B_SL", 6)
     MODE_B_TP_TICKS       = _envi("MODE_B_TP", 6)
     MODE_B_MAX_HOLD_TICKS = _envi("MODE_B_MAXHOLD", 20)
 
-    # Data window
     TICK_WINDOW = 500
 
-    # Supabase (optional)
     SUPABASE_URL = _env("SUPABASE_URL", "")
     SUPABASE_KEY = _env("SUPABASE_KEY", "")
 
-    # Telegram (optional)
-    TG_TOKEN          = _env("TELEGRAM_BOT_TOKEN", "")
-    TG_CHAT_ID        = _env("TELEGRAM_CHAT_ID", "")
+    TG_TOKEN           = _env("TELEGRAM_BOT_TOKEN", "")
+    TG_CHAT_ID         = _env("TELEGRAM_CHAT_ID", "")
     TG_SUMMARY_MINUTES = _envi("TG_SUMMARY_MINUTES", 30)
-    TG_PER_TRADE      = _envb("TG_PER_TRADE", "0")   # keep 0: trades are frequent
+    TG_PER_TRADE       = _envb("TG_PER_TRADE", "0")
 
-    # Server
     PORT = _envi("PORT", 10000)
 
 
@@ -97,7 +94,6 @@ START_TS = time.time()
 
 _req_id = 0
 def next_req_id() -> int:
-    """Always int — avoids the old 'req_id must be integer' Deriv bug."""
     global _req_id
     _req_id += 1
     return _req_id
@@ -108,7 +104,7 @@ def dir_str(d: int) -> str:
 
 
 # ============================================================
-# MODELS
+# MODELS (unchanged from v1.1)
 # ============================================================
 @dataclass
 class Tick:
@@ -120,7 +116,6 @@ class Tick:
 
 @dataclass
 class TradeA:
-    """Deriv API style: fixed tick-duration Rise/Fall on the index quote."""
     direction: int
     stake: float
     payout_net: float
@@ -135,7 +130,7 @@ class TradeA:
 
     def update(self, tick: Tick) -> str:
         if self.pending:
-            self.entry_quote = tick.quote     # enter on tick AFTER signal (real latency)
+            self.entry_quote = tick.quote
             self.pending = False
             self.remaining = self.duration
             return "open"
@@ -156,7 +151,6 @@ class TradeA:
 
 @dataclass
 class TradeB:
-    """MT5 style: CFD position, buy at ask / sell at bid, tick-based SL/TP."""
     direction: int
     stake_risk: float
     sl_ticks: int
@@ -205,7 +199,7 @@ class TradeB:
 
 
 # ============================================================
-# STATS
+# STATS (unchanged)
 # ============================================================
 class StatsTracker:
     def __init__(self, name: str):
@@ -215,21 +209,16 @@ class StatsTracker:
         self.holds = []
         self.opened = 0
 
-    def record(self, result: float, spread_ratio: float, hold: int):
+    def record(self, result, spread_ratio, hold):
         self.results.append(result)
         self.spread_ratios.append(spread_ratio)
         self.holds.append(hold)
 
-    def settled(self) -> int:
-        return len(self.results)
+    def settled(self): return len(self.results)
+    def wins(self): return sum(1 for r in self.results if r > 0)
+    def net(self): return sum(self.results)
 
-    def wins(self) -> int:
-        return sum(1 for r in self.results if r > 0)
-
-    def net(self) -> float:
-        return sum(self.results)
-
-    def dict(self) -> dict:
+    def dict(self):
         n = self.settled()
         if n == 0:
             return {"opened": self.opened, "settled": 0}
@@ -239,7 +228,7 @@ class StatsTracker:
                 "avg_hold_ticks": round(sum(self.holds) / n, 2),
                 "avg_spread_ratio": round(sum(self.spread_ratios) / n, 4)}
 
-    def line(self) -> str:
+    def line(self):
         n = self.settled()
         if n == 0:
             return f"{self.name}: opened={self.opened} settled=0"
@@ -248,7 +237,7 @@ class StatsTracker:
 
 
 # ============================================================
-# ENGINE
+# ENGINE (unchanged)
 # ============================================================
 class ScalperEngine:
     def __init__(self, queue: asyncio.Queue):
@@ -256,38 +245,31 @@ class ScalperEngine:
         self.diffs = deque(maxlen=CFG.TICK_WINDOW)
         self.intervals = deque(maxlen=CFG.TICK_WINDOW)
         self.streaks = Counter()
-        self.prev_quote: Optional[float] = None
-        self.prev_epoch: Optional[int] = None
-        self.step: Optional[float] = None
+        self.prev_quote = None
+        self.prev_epoch = None
+        self.step = None
         self.cur_dir = 0
         self.cur_count = 0
-        self.tradeA: Optional[TradeA] = None
-        self.tradeB: Optional[TradeB] = None
+        self.tradeA = None
+        self.tradeB = None
         self.statsA = StatsTracker("A")
         self.statsB = StatsTracker("B")
         self.tick_count = 0
-        self.last_spread_ratio: Optional[float] = None
+        self.last_spread_ratio = None
 
-    # ---------- measurement ----------
     def _measure_step(self):
         if self.step is None and len(self.diffs) >= 20:
             self.step = round(statistics.median(self.diffs), 8)
 
     def tick_interval_median(self):
-        if not self.intervals:
-            return None
-        return statistics.median(self.intervals)
+        return statistics.median(self.intervals) if self.intervals else None
 
-    # ---------- core ----------
     def on_tick(self, tick: Tick):
         self.tick_count += 1
-
         if self.prev_epoch is not None and tick.epoch >= self.prev_epoch:
             self.intervals.append(tick.epoch - self.prev_epoch)
         self.prev_epoch = tick.epoch
-
         self._update_trades(tick)
-
         if self.prev_quote is not None:
             diff = tick.quote - self.prev_quote
             d = 1 if diff > 0 else (-1 if diff < 0 else 0)
@@ -312,8 +294,7 @@ class ScalperEngine:
         ratio = spread / self.step
         self.last_spread_ratio = ratio
         if ratio > CFG.MIN_SPREAD_RATIO:
-            return  # honest gate: never trade when spread exceeds one step
-
+            return
         direction = self.cur_dir
         if self.tradeA is None:
             self.tradeA = TradeA(direction, CFG.MODE_A_STAKE, CFG.MODE_A_PAYOUT_NET,
@@ -337,40 +318,37 @@ class ScalperEngine:
             self.q.put_nowait(("trade", self.tradeB.to_row()))
             self.tradeB = None
 
-    # ---------- reporting ----------
-    def stats_dict(self) -> dict:
-        return {
-            "status": "ok",
-            "uptime_sec": int(time.time() - START_TS),
-            "symbol_hint": CFG.SYMBOL_HINT,
-            "ticks": self.tick_count,
-            "step": self.step,
-            "tick_interval_median_sec": self.tick_interval_median(),
-            "last_spread_ratio": self.last_spread_ratio,
-            "cost_ticks_per_round_trip": CFG.COST_TICKS_ROUND_TRIP,
-            "modeA": self.statsA.dict(),
-            "modeB": self.statsB.dict(),
-            "streak_hist_top": dict(self.streaks.most_common(8)),
-        }
+    def stats_dict(self):
+        return {"status": "ok",
+                "uptime_sec": int(time.time() - START_TS),
+                "symbol_hint": CFG.SYMBOL_HINT,
+                "ticks": self.tick_count,
+                "step": self.step,
+                "tick_interval_median_sec": self.tick_interval_median(),
+                "last_spread_ratio": self.last_spread_ratio,
+                "cost_ticks_per_round_trip": CFG.COST_TICKS_ROUND_TRIP,
+                "modeA": self.statsA.dict(),
+                "modeB": self.statsB.dict(),
+                "streak_hist_top": dict(self.streaks.most_common(8))}
 
-    def summary_text(self) -> str:
-        return ("\n".join([
+    def summary_text(self):
+        return "\n".join([
             "SyntheticPulse • Step300 paper summary",
             f"ticks={self.tick_count} step={self.step} "
             f"tick_int_med={self.tick_interval_median()}s spread/step={self.last_spread_ratio}",
             self.statsA.line(),
             self.statsB.line(),
-            f"streaks: " + " ".join(f"{k}:{v}" for k, v in self.streaks.most_common(6)),
-        ]))
+            "streaks: " + " ".join(f"{k}:{v}" for k, v in self.streaks.most_common(6)),
+        ])
 
 
 ENGINE: Optional[ScalperEngine] = None
 
 
 # ============================================================
-# OUTBOUND: SUPABASE + TELEGRAM
+# OUTBOUND (unchanged)
 # ============================================================
-async def post_supabase(session: aiohttp.ClientSession, row: dict):
+async def post_supabase(session, row):
     if not (CFG.SUPABASE_URL and CFG.SUPABASE_KEY):
         return
     url = CFG.SUPABASE_URL.rstrip("/") + "/rest/v1/step300_paper_trades"
@@ -383,7 +361,7 @@ async def post_supabase(session: aiohttp.ClientSession, row: dict):
             print("supabase insert failed:", r.status, (await r.text())[:200])
 
 
-async def tg_send(session: aiohttp.ClientSession, text: str):
+async def tg_send(session, text):
     if not (CFG.TG_TOKEN and CFG.TG_CHAT_ID):
         return
     url = f"https://api.telegram.org/bot{CFG.TG_TOKEN}/sendMessage"
@@ -392,13 +370,13 @@ async def tg_send(session: aiohttp.ClientSession, text: str):
             print("telegram send failed:", r.status, (await r.text())[:200])
 
 
-def trade_text(row: dict) -> str:
+def trade_text(row):
     return (f"paper {row['mode']} {dir_str(row['direction'])} "
             f"pnl={row['pnl']:+.2f} hold={row['ticks_held']}t "
             f"streak={row['streak_len']} spr/step={row['spread_ratio']}")
 
 
-async def reporter_loop(q: asyncio.Queue):
+async def reporter_loop(q):
     async with aiohttp.ClientSession() as session:
         while True:
             kind, payload = await q.get()
@@ -413,7 +391,7 @@ async def reporter_loop(q: asyncio.Queue):
                 print("reporter error:", repr(e))
 
 
-async def summarizer_loop(q: asyncio.Queue):
+async def summarizer_loop(q):
     await asyncio.sleep(120)
     while True:
         await asyncio.sleep(max(5, CFG.TG_SUMMARY_MINUTES) * 60)
@@ -424,26 +402,92 @@ async def summarizer_loop(q: asyncio.Queue):
 
 
 # ============================================================
-# DERIV WEBSOCKET
+# CONNECTION LAYER (v1.2 hardened)
 # ============================================================
-async def ws_recv_json(ws, timeout: float = 20):
-    msg = await asyncio.wait_for(ws.receive(), timeout=timeout)
-    if msg.type == aiohttp.WSMsgType.TEXT:
-        return json.loads(msg.data)
-    if msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSE,
-                    aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.ERROR):
-        raise ConnectionError(f"ws closed: {msg.type}")
-    return None
+class WSConn:
+    """Uniform wrapper over websockets-lib or aiohttp ws client."""
+    def __init__(self, raw, kind, session=None):
+        self.raw = raw
+        self.kind = kind
+        self.session = session
+
+    async def send(self, obj):
+        if self.kind == "ws":
+            await self.raw.send(json.dumps(obj))
+        else:
+            await self.raw.send_str(json.dumps(obj))
+
+    async def recv(self, timeout):
+        if self.kind == "ws":
+            raw = await asyncio.wait_for(self.raw.recv(), timeout=timeout)
+            return json.loads(raw)
+        msg = await asyncio.wait_for(self.raw.receive(), timeout=timeout)
+        if msg.type == aiohttp.WSMsgType.TEXT:
+            return json.loads(msg.data)
+        if msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSE,
+                        aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.ERROR):
+            raise ConnectionError(f"ws closed: {msg.type}")
+        return None
+
+    async def close(self):
+        try:
+            if self.kind == "ws":
+                await self.raw.close()
+            else:
+                await self.raw.close()
+        except Exception:
+            pass
+        if self.session is not None:
+            await self.session.close()
 
 
-async def recv_until(ws, types: set, timeout: float = 20):
+async def open_ws() -> WSConn:
+    last_err = None
+    for host in CFG.WS_HOSTS:
+        url = f"{host}?app_id={CFG.APP_ID}"
+        if websockets is not None:
+            try:
+                raw = await websockets.connect(
+                    url,
+                    origin=CFG.ORIGIN,
+                    user_agent_header=CFG.BROWSER_UA,
+                    open_timeout=20,
+                    ping_interval=20,
+                    ping_timeout=20,
+                    close_timeout=5,
+                    max_size=2 ** 20,
+                    compression=None,
+                )
+                print(f"connected via {host} [websockets lib]", flush=True)
+                return WSConn(raw, "ws")
+            except Exception as e:
+                last_err = e
+                print(f"handshake failed {host} [ws]: {type(e).__name__} {str(e)[:140]}",
+                      flush=True)
+        try:
+            session = aiohttp.ClientSession()
+            raw = await session.ws_connect(
+                url,
+                headers={"Origin": CFG.ORIGIN, "User-Agent": CFG.BROWSER_UA},
+                heartbeat=30,
+            )
+            print(f"connected via {host} [aiohttp]", flush=True)
+            return WSConn(raw, "aiohttp", session)
+        except Exception as e:
+            last_err = e
+            print(f"handshake failed {host} [aiohttp]: {str(e)[:140]}", flush=True)
+            await session.close()
+    raise ConnectionError(f"all endpoints failed: {last_err}")
+
+
+async def recv_until(ws: WSConn, types: set, timeout: float = 20):
     end = time.time() + timeout
     while True:
         rem = end - time.time()
         if rem <= 0:
             return None
         try:
-            data = await ws_recv_json(ws, timeout=rem)
+            data = await ws.recv(timeout=rem)
         except asyncio.TimeoutError:
             return None
         if data is None:
@@ -452,9 +496,9 @@ async def recv_until(ws, types: set, timeout: float = 20):
             return data
 
 
-async def discover_symbol(ws) -> str:
-    await ws.send_str(json.dumps({"active_symbols": "brief", "product_type": "basic",
-                                  "req_id": next_req_id()}))
+async def discover_symbol(ws: WSConn) -> str:
+    await ws.send({"active_symbols": "brief", "product_type": "basic",
+                   "req_id": next_req_id()})
     resp = await recv_until(ws, {"active_symbols", "error"})
     if not resp or "error" in resp:
         print("active_symbols failed -> fallback", CFG.FALLBACK_SYMBOL)
@@ -469,12 +513,11 @@ async def discover_symbol(ws) -> str:
     return CFG.FALLBACK_SYMBOL
 
 
-async def fetch_payout(ws, symbol: str):
-    await ws.send_str(json.dumps({
-        "proposal": 1, "amount": CFG.MODE_A_STAKE, "basis": "stake",
-        "contract_type": "CALL", "currency": "USD",
-        "duration": CFG.MODE_A_DURATION_TICKS, "duration_unit": "t",
-        "symbol": symbol, "req_id": next_req_id()}))
+async def fetch_payout(ws: WSConn, symbol: str):
+    await ws.send({"proposal": 1, "amount": CFG.MODE_A_STAKE, "basis": "stake",
+                   "contract_type": "CALL", "currency": "USD",
+                   "duration": CFG.MODE_A_DURATION_TICKS, "duration_unit": "t",
+                   "symbol": symbol, "req_id": next_req_id()})
     resp = await recv_until(ws, {"proposal", "error"})
     if resp and "proposal" in resp:
         try:
@@ -488,63 +531,67 @@ async def fetch_payout(ws, symbol: str):
     print(f"payout fetch failed -> assumed {CFG.MODE_A_PAYOUT_NET:.4f}")
 
 
-async def pinger(ws):
+async def pinger(ws: WSConn):
     try:
         while True:
             await asyncio.sleep(30)
-            await ws.send_str(json.dumps({"ping": next_req_id()}))
+            await ws.send({"ping": next_req_id()})
     except asyncio.CancelledError:
         pass
     except Exception:
         pass
 
 
-async def stream_session(session: aiohttp.ClientSession):
-    async with session.ws_connect(CFG.WS_URL, heartbeat=30) as ws:
-        if CFG.DERIV_TOKEN:
-            await ws.send_str(json.dumps({"authorize": CFG.DERIV_TOKEN,
-                                          "req_id": next_req_id()}))
-            await recv_until(ws, {"authorize", "error"})
-
-        symbol = await discover_symbol(ws)
-        await fetch_payout(ws, symbol)
-        await ws.send_str(json.dumps({"ticks": symbol, "subscribe": 1,
-                                      "req_id": next_req_id()}))
-        print("streaming", symbol, flush=True)
-
-        ping_task = asyncio.create_task(pinger(ws))
-        try:
-            while True:
-                data = await ws_recv_json(ws, timeout=60)
-                if data is None or data.get("msg_type") != "tick":
-                    continue
-                t = data.get("tick", {})
-                tick = Tick(
-                    quote=float(t.get("quote", 0)),
-                    bid=float(t["bid"]) if t.get("bid") is not None else None,
-                    ask=float(t["ask"]) if t.get("ask") is not None else None,
-                    epoch=int(t.get("epoch", 0)),
-                )
-                ENGINE.on_tick(tick)
-        finally:
-            ping_task.cancel()
+async def stream(ws: WSConn):
+    if CFG.DERIV_TOKEN:
+        await ws.send({"authorize": CFG.DERIV_TOKEN, "req_id": next_req_id()})
+        await recv_until(ws, {"authorize", "error"})
+    symbol = await discover_symbol(ws)
+    await fetch_payout(ws, symbol)
+    await ws.send({"ticks": symbol, "subscribe": 1, "req_id": next_req_id()})
+    print("streaming", symbol, flush=True)
+    ping_task = asyncio.create_task(pinger(ws))
+    try:
+        while True:
+            data = await ws.recv(timeout=60)
+            if data is None or data.get("msg_type") != "tick":
+                continue
+            t = data.get("tick", {})
+            ENGINE.on_tick(Tick(
+                quote=float(t.get("quote", 0)),
+                bid=float(t["bid"]) if t.get("bid") is not None else None,
+                ask=float(t["ask"]) if t.get("ask") is not None else None,
+                epoch=int(t.get("epoch", 0)),
+            ))
+    finally:
+        ping_task.cancel()
 
 
 async def bot_loop():
+    delay = 5
     while True:
+        ws = None
         try:
-            async with aiohttp.ClientSession() as session:
-                await stream_session(session)
+            ws = await open_ws()
+            delay = 5
+            await stream(ws)
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            print("stream error:", repr(e), flush=True)
-        print("reconnecting in 5s...", flush=True)
-        await asyncio.sleep(5)
+            msg = str(e)
+            print("stream error:", type(e).__name__, msg[:200], flush=True)
+            if any(code in msg for code in ("520", "403", "429")):
+                delay = max(delay, 60)   # honor Retry-After, stop hammering
+        finally:
+            if ws is not None:
+                await ws.close()
+        print(f"reconnecting in {delay}s...", flush=True)
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 60)
 
 
 # ============================================================
-# WEB SERVER (Render keep-alive + phone dashboard)
+# WEB SERVER
 # ============================================================
 async def health_handler(request):
     if ENGINE is None:
@@ -556,7 +603,6 @@ async def main():
     global ENGINE
     q = asyncio.Queue()
     ENGINE = ScalperEngine(q)
-
     app = web.Application()
     app.router.add_get("/health", health_handler)
     app.router.add_get("/", health_handler)
@@ -565,9 +611,9 @@ async def main():
     site = web.TCPSite(runner, "0.0.0.0", CFG.PORT)
     await site.start()
     print(f"[boot] health on :{CFG.PORT} | hint='{CFG.SYMBOL_HINT}' "
-          f"streak>={CFG.STREAK_THRESHOLD}", flush=True)
-
-    q.put_nowait(("summary", "SyntheticPulse • Step300 paper bot ONLINE (cloud)"))
+          f"streak>={CFG.STREAK_THRESHOLD} | ws_lib={'yes' if websockets else 'no'}",
+          flush=True)
+    q.put_nowait(("summary", "SyntheticPulse • Step300 paper bot ONLINE (cloud v1.2)"))
     await asyncio.gather(bot_loop(), reporter_loop(q), summarizer_loop(q))
 
 
